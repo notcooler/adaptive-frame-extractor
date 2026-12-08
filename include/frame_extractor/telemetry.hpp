@@ -58,10 +58,20 @@ struct FrameTelemetry {
   }
 };
 
+// Values DJI writes only in some samples of a track (typically the first) but
+// which apply to all of them. Pass the same state to every sample of a track.
+struct DjiParserState {
+  std::string protocol{};
+  std::optional<std::uint64_t> coordinate_units{};
+  std::optional<std::string> model{};
+  std::optional<std::string> serial_number{};
+};
+
 // Decodes one protobuf sample of a DJI "djmd" track. Returns nullopt when the
 // bytes are not a recognised DJI sample. time_seconds is left at zero.
 [[nodiscard]] std::optional<FrameTelemetry> parseDjiTelemetrySample(
-    std::span<const std::uint8_t> sample);
+    std::span<const std::uint8_t> sample,
+    DjiParserState* state = nullptr);
 
 // Parses the text of a DJI SRT subtitle file: one cue per video frame, each
 // holding values such as "[latitude: 51.807104] [longitude: 5.838773]

@@ -241,6 +241,27 @@ TEST_CASE("DJI telemetry sample is decoded") {
   CHECK(*telemetry->gps_date_time == "2026:12:01 13:36:06.546");
 }
 
+TEST_CASE("DJI telemetry samples reuse the protocol and units sent earlier") {
+  // Only the first sample of a real track carries the header and unit fields.
+  const auto bare = [](double latitude, double longitude, std::int64_t altitude_mm) {
+    const Bytes gps = lengthDelimited(1, concat({real(2, latitude), real(3, longitude)}));
+    return lengthDelimited(
+        3, lengthDelimited(3, lengthDelimited(4, concat({gps, number(2, static_cast<std::uint64_t>(altitude_mm))}))));
+  };
+  const auto second = bare(51.8, 5.9, 2000);
+  CHECK_FALSE(fe::parseDjiTelemetrySample(second));  // stateless: unknown protocol
+
+  fe::DjiParserState state;
+  const auto first = fe::parseDjiTelemetrySample(miniSample(51.7, 5.8, 1000), &state);
+  const auto later = fe::parseDjiTelemetrySample(second, &state);
+  REQUIRE((first && later));
+  CHECK(*first->latitude == Approx(51.7));
+  CHECK(*later->latitude == Approx(51.8));
+  CHECK(*later->longitude == Approx(5.9));
+  CHECK(*later->absolute_altitude == Approx(2.0));
+  CHECK(*later->model == "FC9313");
+}
+
 TEST_CASE("DJI telemetry rejects data that is not a DJI sample") {
   CHECK_FALSE(fe::parseDjiTelemetrySample(Bytes{}));
   CHECK_FALSE(fe::parseDjiTelemetrySample(Bytes{0x08, 0x01}));
