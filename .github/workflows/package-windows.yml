@@ -1,6 +1,7 @@
 name: Package Windows
 
 on:
+  workflow_dispatch:
   workflow_call:
     outputs:
       artifact_name:
