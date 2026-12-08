@@ -61,6 +61,7 @@ Fast motion:   ●   ●   ●   ●   ●   ●   ●   ●
 - **Manual frame extraction** from the preview
 - **JPEG, lossless PNG, or lossless TIFF** output at source resolution
 - Optional **16-bit PNG and TIFF**, keeping the precision of 10-bit and higher video
+- Optional **DJI drone metadata**: per-frame GPS position, altitude, and time copied from the video's telemetry into each image's EXIF data
 - Frame-accurate navigation and live preview
 - Optional separate output folders for each selected region
 - CSV manifest, extraction settings, and summary saved alongside the images
@@ -100,7 +101,9 @@ and drag **Frame Extractor.app** into **Applications**.
 2. Choose an output directory.
 3. Select an adaptive preset or fixed interval.
 4. Optionally mark one or more regions on the timeline.
-5. Choose JPEG, PNG, or TIFF, and optionally 16-bit for PNG or TIFF.
+5. Choose JPEG, PNG, or TIFF, and optionally 16-bit for PNG or TIFF. Tick
+   **Embed drone GPS metadata** to copy DJI telemetry into the images (see
+   [Drone metadata](#drone-metadata)).
 6. Click **Start extraction**.
 
 For adaptive extraction, **Low**, **Medium**, and **High** control how densely
@@ -132,6 +135,24 @@ metadata:
     ...
 ```
 
+## Drone metadata
+
+DJI drones record timed telemetry for every video frame in a `djmd` metadata
+track. With **Embed drone GPS metadata** (GUI) or `--embed-metadata` (CLI),
+each saved image gets the telemetry sample closest to its frame as EXIF data,
+so GIS and photogrammetry tools can read it like a photo from the drone:
+
+- GPS latitude, longitude, altitude (above or below sea level), and GPS
+  date and time (UTC; also written as the EXIF capture time)
+- Camera make and model
+
+It works with JPEG, PNG (an `eXIf` chunk), and TIFF output, at 8 or 16 bits,
+and for manual **Extract** captures (which then add `_gps` to the file name).
+Videos without a GPS telemetry track (or MP4/MOV files that are not from a DJI
+drone) are processed normally, with a warning, and no metadata is written.
+The track layouts follow those documented by [ExifTool](https://exiftool.org/);
+models that ExifTool does not yet describe are not recognised.
+
 ## Command-line interface
 
 A CLI is included for scripted workflows:
@@ -139,6 +160,9 @@ A CLI is included for scripted workflows:
 ```sh
 ./build/release/frame-extractor input.mp4 --output-dir output
 ```
+
+Add `--embed-metadata` (or `output.embed_drone_metadata: true` in a config
+file) to embed drone metadata, described below.
 
 Run the following for all available options:
 

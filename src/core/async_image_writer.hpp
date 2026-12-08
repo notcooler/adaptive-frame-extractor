@@ -10,6 +10,7 @@
 #include <exception>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -33,7 +34,10 @@ class AsyncImageWriter final {
   AsyncImageWriter(const AsyncImageWriter&) = delete;
   AsyncImageWriter& operator=(const AsyncImageWriter&) = delete;
 
-  void enqueue(std::filesystem::path path, const cv::Mat& frame_bgr);
+  void enqueue(
+      std::filesystem::path path,
+      const cv::Mat& frame_bgr,
+      std::optional<FrameTelemetry> telemetry = std::nullopt);
   void finish();
 
   [[nodiscard]] std::size_t writtenCount() const;
@@ -44,6 +48,7 @@ class AsyncImageWriter final {
     std::filesystem::path path;
     cv::Mat frame_bgr;
     std::size_t memory_bytes{};
+    std::optional<FrameTelemetry> telemetry{};
   };
 
   void writeImage(const PendingImage& image) const;

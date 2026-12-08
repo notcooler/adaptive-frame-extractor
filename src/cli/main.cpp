@@ -27,6 +27,7 @@ struct CliOptions {
   std::optional<std::filesystem::path> output_dir;
   std::size_t start_frame{};
   std::optional<std::size_t> max_frames;
+  bool embed_metadata{};
 };
 
 std::atomic<fe::CancellationToken*> active_token{nullptr};
@@ -73,6 +74,8 @@ void printUsage(std::ostream& output) {
       << "  --start-frame N         First presentation-frame index (default: 0)\n"
       << "  --max-frames N          Maximum frames to process (must be >= 1)\n"
       << "  --duration-frames N     Alias for --max-frames\n"
+      << "  --embed-metadata        Copy DJI GPS position, altitude, and time from the video's\n"
+      << "                          telemetry into each image's EXIF data\n"
       << "  -h, --help              Show this help\n"
       << "  --version               Show the version\n";
 }
@@ -112,6 +115,8 @@ CliOptions parseArguments(int argc, char** argv) {
     } else if (argument == "--max-frames") {
       options.max_frames = parseNonnegative(
           requireValue(index, argc, argv, argument), argument, false);
+    } else if (argument == "--embed-metadata") {
+      options.embed_metadata = true;
     } else if (argument == "--duration-frames") {
       duration_frames = parseNonnegative(
           requireValue(index, argc, argv, argument), argument, false);
@@ -221,7 +226,10 @@ int main(int argc, char** argv) {
     }
 
     const auto options = parseArguments(argc, argv);
-    const auto config = options.config_path ? fe::loadConfig(*options.config_path) : fe::Config{};
+    auto config = options.config_path ? fe::loadConfig(*options.config_path) : fe::Config{};
+    if (options.embed_metadata) {
+      config.output.embed_drone_metadata = true;
+    }
     fe::CancellationToken cancellation;
     TerminalObserver observer;
     const fe::ProcessOptions process_options{
