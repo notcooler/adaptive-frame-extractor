@@ -2,6 +2,7 @@
 #include "platform.hpp"
 
 #include "frame_extractor/detail/image_writer.hpp"
+#include "frame_extractor/telemetry.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -98,7 +100,8 @@ std::filesystem::path outputPath(
     const std::filesystem::path& directory,
     const DecodedFrame& frame,
     ImageFormat image_format,
-    int image_bit_depth) {
+    int image_bit_depth,
+    bool embed_drone_metadata) {
   std::ostringstream filename;
   // Seek-derived frame ordinals can collide on variable-rate video. Use the
   // source timestamp directly, without rounding it to a frame rate or seconds.
@@ -113,8 +116,34 @@ std::filesystem::path outputPath(
   if (image_bit_depth == 16) {
     filename << "_16bit";
   }
+  // Likewise for a capture with embedded metadata.
+  if (embed_drone_metadata) {
+    filename << "_gps";
+  }
   filename << '.' << toString(image_format);
   return directory / filename.str();
+}
+
+// A missing or unreadable telemetry track is not an error: the frame is saved
+// without it.
+std::optional<FrameTelemetry> telemetryForFrame(
+    const std::filesystem::path& input_video,
+    const DecodedFrame& frame) {
+  try {
+    const auto telemetry = DroneTelemetry::load(input_video);
+    if (!telemetry) {
+      return std::nullopt;
+    }
+    const FrameTelemetry* sample = frame.ptsSeconds()
+        ? telemetry->nearest(*frame.ptsSeconds())
+        : telemetry->atIndex(frame.decoded_frame_index);
+    if (sample == nullptr || !sample->hasPosition()) {
+      return std::nullopt;
+    }
+    return *sample;
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
 }
 
 bool existingRegularFile(const std::filesystem::path& path) {
@@ -152,7 +181,8 @@ class ManualFrameExporter::Impl {
       std::filesystem::path output_directory,
       double timestamp_seconds,
       ImageFormat image_format,
-      int image_bit_depth) {
+      int image_bit_depth,
+      bool embed_drone_metadata) {
     reapFinished();
     if (worker_.joinable()) {
       return false;
@@ -181,13 +211,15 @@ class ManualFrameExporter::Impl {
            output_directory = std::move(output_directory),
            timestamp_seconds,
            image_format,
-           image_bit_depth] {
+           image_bit_depth,
+           embed_drone_metadata] {
             run(
                 input_video,
                 output_directory,
                 timestamp_seconds,
                 image_format,
-                image_bit_depth);
+                image_bit_depth,
+                embed_drone_metadata);
           }};
     } catch (const std::exception& error) {
       std::lock_guard lock{mutex_};
@@ -226,7 +258,8 @@ class ManualFrameExporter::Impl {
       const std::filesystem::path& output_directory,
       double target_seconds,
       ImageFormat image_format,
-      int image_bit_depth) noexcept {
+      int image_bit_depth,
+      bool embed_drone_metadata) noexcept {
     try {
       validateImageBitDepth(image_format, image_bit_depth);
       const auto frame_directory = output_directory / "manual_frames"
@@ -254,15 +287,20 @@ class ManualFrameExporter::Impl {
       }
 
       const auto output_path = outputPath(
-          frame_directory, *selected, image_format, image_bit_depth);
+          frame_directory, *selected, image_format, image_bit_depth,
+          embed_drone_metadata);
       const bool already_exists = existingRegularFile(output_path);
 
       if (!already_exists) {
         const detail::ImageFileWriter writer{image_format};
+        const auto telemetry = embed_drone_metadata
+            ? telemetryForFrame(input_video, *selected)
+            : std::optional<FrameTelemetry>{};
+        const FrameTelemetry* embedded = telemetry ? &*telemetry : nullptr;
         if (image_bit_depth == 16) {
-          writer.writeAtomically(output_path, selected->fullBgr16());
+          writer.writeAtomically(output_path, selected->fullBgr16(), embedded);
         } else {
-          writer.writeAtomically(output_path, selected->fullBgr());
+          writer.writeAtomically(output_path, selected->fullBgr(), embedded);
         }
       }
 
@@ -318,13 +356,15 @@ bool ManualFrameExporter::start(
     std::filesystem::path output_directory,
     double timestamp_seconds,
     ImageFormat image_format,
-    int image_bit_depth) {
+    int image_bit_depth,
+    bool embed_drone_metadata) {
   return impl_->start(
       std::move(input_video),
       std::move(output_directory),
       timestamp_seconds,
       image_format,
-      image_bit_depth);
+      image_bit_depth,
+      embed_drone_metadata);
 }
 
 void ManualFrameExporter::reset() { impl_->reset(); }

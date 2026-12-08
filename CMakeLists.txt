@@ -85,12 +85,14 @@ add_library(frame_extractor_core
   src/core/atomic_output_file.cpp
   src/core/config.cpp
   src/core/decoder.cpp
+  src/core/exif_writer.cpp
   src/core/extraction_run.cpp
   src/core/image_processing.cpp
   src/core/image_writer.cpp
   src/core/output.cpp
   src/core/processor.cpp
   src/core/run_files.cpp
+  src/core/telemetry.cpp
   src/core/tracking.cpp
 )
 add_library(frame_extractor::core ALIAS frame_extractor_core)
@@ -385,6 +387,7 @@ if(FRAME_EXTRACTOR_BUILD_TESTS)
     tests/test_image_processing.cpp
     tests/test_output.cpp
     tests/test_processor.cpp
+    tests/test_telemetry.cpp
     tests/test_tracking.cpp
   )
   target_link_libraries(frame_extractor_tests

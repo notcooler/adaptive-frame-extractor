@@ -145,6 +145,15 @@ ControlSidebarResult drawControlSidebar(
             "higher video. Files are about twice as large."
           : "JPEG is always 8-bit. Choose PNG or TIFF for 16-bit output.");
   ImGui::EndDisabled();
+  ImGui::BeginDisabled(!view.controls_enabled);
+  if (ImGui::Checkbox("Embed drone GPS metadata", &project.embed_drone_metadata)) {
+    result.project_changed = true;
+  }
+  ImGui::EndDisabled();
+  ImGui::SetItemTooltip(
+      "Copy each frame's GPS position, altitude, and time from the DJI "
+      "telemetry in the video into the image's EXIF data. Videos without "
+      "telemetry are saved without it.");
   ImGui::Spacing();
   ImGui::BeginDisabled(!view.controls_enabled || project.regions.empty());
   if (ImGui::Checkbox(

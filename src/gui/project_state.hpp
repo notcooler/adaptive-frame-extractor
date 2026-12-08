@@ -23,6 +23,8 @@ struct ProjectState {
   // The user's 8/16 choice. It is kept while JPEG is selected so switching
   // back to PNG or TIFF restores it; see outputBitDepthForProject().
   int image_bit_depth{8};
+  // Copy DJI GPS telemetry from the video into saved images' EXIF data.
+  bool embed_drone_metadata{};
   bool group_keyframes_by_region{};
   double playhead_seconds{};
   std::vector<TimeRange> regions;

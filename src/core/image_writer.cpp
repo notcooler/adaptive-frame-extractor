@@ -1,6 +1,7 @@
 #include "frame_extractor/detail/image_writer.hpp"
 
 #include "frame_extractor/detail/atomic_output_file.hpp"
+#include "frame_extractor/detail/exif_writer.hpp"
 
 #include <opencv2/imgcodecs.hpp>
 
@@ -56,7 +57,8 @@ ImageFileWriter::ImageFileWriter(
 
 void ImageFileWriter::writeAtomically(
     const std::filesystem::path& path,
-    const cv::Mat& frame_bgr) const {
+    const cv::Mat& frame_bgr,
+    const FrameTelemetry* telemetry) const {
   if (path.empty() || !extensionMatches(path, format_)) {
     throw std::invalid_argument(
         "image path extension does not match the selected format: "
@@ -88,6 +90,9 @@ void ImageFileWriter::writeAtomically(
     std::vector<unsigned char> encoded;
     if (!cv::imencode(path.extension().string(), frame_bgr, encoded, encoding_parameters_)) {
       throw std::runtime_error("encoder returned no output");
+    }
+    if (telemetry != nullptr) {
+      encoded = embedExif(format_, std::move(encoded), *telemetry);
     }
     std::ofstream output{output_file.temporaryPath(), std::ios::binary};
     output.write(

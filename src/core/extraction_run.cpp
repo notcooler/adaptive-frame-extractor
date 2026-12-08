@@ -1,6 +1,7 @@
 #include "frame_extractor/extraction_run.hpp"
 
 #include "frame_extractor/decoder.hpp"
+#include "frame_extractor/telemetry.hpp"
 #include "extraction_source.hpp"
 
 #include <chrono>
@@ -52,6 +53,27 @@ std::string currentExceptionMessage() {
   }
 }
 
+// Telemetry is a convenience: a video without it, or one that cannot be read
+// for it, still produces images, with a warning.
+std::shared_ptr<const DroneTelemetry> loadDroneTelemetry(
+    const std::filesystem::path& video,
+    DiagnosticObserver* observer) {
+  std::string warning;
+  try {
+    if (auto telemetry = DroneTelemetry::load(video)) {
+      return std::make_shared<const DroneTelemetry>(std::move(*telemetry));
+    }
+    warning = "No DJI GPS telemetry found in the video; images are saved without it";
+  } catch (const std::exception& error) {
+    warning = std::string{"Cannot read DJI telemetry, images are saved without it: "}
+        + error.what();
+  }
+  if (observer != nullptr) {
+    observer->onEvent(WarningEvent{std::move(warning)});
+  }
+  return nullptr;
+}
+
 void appendError(std::string& destination, std::string message) {
   if (message.empty()) {
     return;
@@ -84,6 +106,9 @@ ExtractionRunResult detail::runExtractionWithSource(
     outcome.video_info = decoder->info();
 
     if (request.output_directory) {
+      if (request.config.output.embed_drone_metadata && !request.output_options.drone_telemetry) {
+        request.output_options.drone_telemetry = loadDroneTelemetry(request.input_video, observer);
+      }
       writer = std::make_unique<RunOutputWriter>(
           *request.output_directory, request.config, request.output_options);
       outcome.output_paths = writer->paths();

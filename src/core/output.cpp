@@ -6,6 +6,7 @@
 #include <chrono>
 #include <ctime>
 #include <iomanip>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -111,17 +112,29 @@ void RunOutputWriter::onFrameSelected(
   if (frame_bgr.empty()) {
     throw std::invalid_argument("selected keyframe image must not be empty");
   }
+  std::optional<FrameTelemetry> telemetry;
+  if (options_.drone_telemetry) {
+    const FrameTelemetry* sample = nullptr;
+    if (const auto seconds = selected.ptsSeconds()) {
+      sample = options_.drone_telemetry->nearest(*seconds);
+    } else {
+      sample = options_.drone_telemetry->atIndex(selected.decoded_frame_index);
+    }
+    if (sample != nullptr && sample->hasPosition()) {
+      telemetry = *sample;
+    }
+  }
   const auto image_path = paths_.run_dir / detail::keyframeRelativePath(
       selected, image_format_, options_.group_keyframes_by_region);
   if (image_bit_depth_ == 16 && frame_bgr.depth() == CV_8U) {
     cv::Mat widened;
     frame_bgr.convertTo(widened, CV_16U, 257.0);
-    image_writer_->enqueue(image_path, widened);
+    image_writer_->enqueue(image_path, widened, std::move(telemetry));
   } else if (image_bit_depth_ == 8 && frame_bgr.depth() != CV_8U) {
     throw std::invalid_argument(
         "selected keyframe image must be 8-bit for 8-bit output");
   } else {
-    image_writer_->enqueue(image_path, frame_bgr);
+    image_writer_->enqueue(image_path, frame_bgr, std::move(telemetry));
   }
   ++enqueued_images_;
 }

@@ -58,6 +58,10 @@ struct OutputConfig {
   ImageFormat image_format{ImageFormat::jpg};
   // Bits per channel in saved images: 8 or 16. JPEG supports only 8.
   int image_bit_depth{8};
+  // Copy per-frame DJI drone telemetry (GPS position, altitude, time) from the
+  // video into each saved image's EXIF metadata. Videos without telemetry are
+  // saved without it and a warning is reported.
+  bool embed_drone_metadata{false};
 
   bool operator==(const OutputConfig&) const = default;
 };
