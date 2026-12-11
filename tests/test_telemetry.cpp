@@ -655,3 +655,29 @@ TEST_CASE("Serial number is written as BodySerialNumber") {
   CHECK(readExif(fe::ImageFormat::png, Bytes{embedded.begin(), embedded.end()}).exif_text.at(0xA431)
         == "98JFN3Q5S016S6");
 }
+
+TEST_CASE("An incomplete video track does not repeat one position for every frame") {
+  // One track sample against many SRT cues, as when only the first sample of
+  // a track could be decoded.
+  auto only_sample = sampleTelemetry();
+  only_sample.serial_number = "98JFN3Q5S016S6";
+  const fe::DroneTelemetry track{{only_sample}};
+  std::string text;
+  for (int index = 0; index < 4; ++index) {
+    text += std::to_string(index + 1) + "\n00:00:0" + std::to_string(index) + ",000 --> 00:00:0"
+        + std::to_string(index) + ",500\n[latitude: 51.80" + std::to_string(index)
+        + "] [longitude: 5.83] [iso: 100]\n\n";
+  }
+  const fe::DroneTelemetry srt{fe::parseDjiSrt(text)};
+  REQUIRE(srt.size() == 4U);
+
+  const auto merged = fe::mergeDroneTelemetry(track, srt);
+  REQUIRE(merged.size() == 4U);
+  for (int index = 0; index < 4; ++index) {
+    const auto* sample = merged.nearest(index);
+    REQUIRE(sample != nullptr);
+    CHECK(*sample->latitude == Approx(51.80 + index * 0.001));
+    CHECK(sample->model == "FC9313");
+    CHECK(sample->serial_number == "98JFN3Q5S016S6");
+  }
+}

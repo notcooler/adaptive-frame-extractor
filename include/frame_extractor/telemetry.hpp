@@ -131,6 +131,9 @@ struct DroneTelemetryLookup {
 // Fills values missing from each sample of `track` with those of the `srt`
 // sample nearest in time (within half a second): camera settings, relative
 // altitude, colour temperature, and, without a fix in the track, position.
+// A track with fewer than half as many samples as the SRT has cues is taken
+// as incomplete: the SRT samples are used instead, with the track's model and
+// serial number.
 [[nodiscard]] DroneTelemetry mergeDroneTelemetry(
     const DroneTelemetry& track,
     const DroneTelemetry& srt);
