@@ -224,8 +224,14 @@ bool validPosition(double latitude, double longitude) {
 
 }  // namespace
 
-std::optional<FrameTelemetry> parseDjiTelemetrySample(Bytes sample) {
-  const auto protocol = findProtocol(sample);
+std::optional<FrameTelemetry> parseDjiTelemetrySample(Bytes sample, DjiParserState* state) {
+  DjiParserState local;
+  DjiParserState& known = state != nullptr ? *state : local;
+  // The protocol name is only written in some samples; later ones rely on it.
+  if (auto found = findProtocol(sample); !found.empty()) {
+    known.protocol = std::move(found);
+  }
+  const auto& protocol = known.protocol;
   if (!protocol.starts_with("dvtm_")) {
     return std::nullopt;
   }
@@ -234,14 +240,16 @@ std::optional<FrameTelemetry> parseDjiTelemetrySample(Bytes sample) {
   telemetry.make = "DJI";
   if (const auto model = find(sample, {1, 1, 10}); model && model->wire_type == 2) {
     if (const auto text = asString(*model); isPrintable(text) && !text.empty()) {
-      telemetry.model = text;
+      known.model = text;
     }
   }
+  telemetry.model = known.model;
   if (const auto serial = find(sample, {1, 1, 5}); serial && serial->wire_type == 2) {
     if (const auto text = asString(*serial); isPrintable(text) && !text.empty()) {
-      telemetry.serial_number = text;
+      known.serial_number = text;
     }
   }
+  telemetry.serial_number = known.serial_number;
   if (const auto frame = find(sample, {3, 1, 1}); frame && frame->wire_type == 0) {
     telemetry.frame_number = static_cast<std::int64_t>(frame->varint);
   }
@@ -257,8 +265,10 @@ std::optional<FrameTelemetry> parseDjiTelemetrySample(Bytes sample) {
     if (!latitude || !longitude || latitude->wire_type != 1 || longitude->wire_type != 1) {
       continue;
     }
-    const auto units = child(gps->bytes, 1);
-    const bool degrees = alwaysDegrees(protocol) || (units && units->varint == 1U);
+    if (const auto units = child(gps->bytes, 1)) {
+      known.coordinate_units = units->varint;
+    }
+    const bool degrees = alwaysDegrees(protocol) || known.coordinate_units == 1U;
     double lat = asDouble(*latitude);
     double lon = asDouble(*longitude);
     if (!degrees) {
@@ -378,10 +388,11 @@ std::optional<DroneTelemetry> DroneTelemetry::load(const std::filesystem::path& 
     throw std::bad_alloc{};
   }
   std::vector<FrameTelemetry> samples;
+  DjiParserState parser_state;
   while (av_read_frame(format.get(), packet.get()) >= 0) {
     if (packet->stream_index == stream_index && packet->data != nullptr) {
       auto sample = parseDjiTelemetrySample(
-          Bytes{packet->data, static_cast<std::size_t>(packet->size)});
+          Bytes{packet->data, static_cast<std::size_t>(packet->size)}, &parser_state);
       const std::int64_t stamp = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
       if (sample && stamp != AV_NOPTS_VALUE) {
         sample->time_seconds = static_cast<double>(stamp) * av_q2d(time_base);

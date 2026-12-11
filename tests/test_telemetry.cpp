@@ -241,6 +241,27 @@ TEST_CASE("DJI telemetry sample is decoded") {
   CHECK(*telemetry->gps_date_time == "2026:12:01 13:36:06.546");
 }
 
+TEST_CASE("DJI telemetry samples reuse the protocol and units sent earlier") {
+  // Only the first sample of a real track carries the header and unit fields.
+  const auto bare = [](double latitude, double longitude, std::int64_t altitude_mm) {
+    const Bytes gps = lengthDelimited(1, concat({real(2, latitude), real(3, longitude)}));
+    return lengthDelimited(
+        3, lengthDelimited(3, lengthDelimited(4, concat({gps, number(2, static_cast<std::uint64_t>(altitude_mm))}))));
+  };
+  const auto second = bare(51.8, 5.9, 2000);
+  CHECK_FALSE(fe::parseDjiTelemetrySample(second));  // stateless: unknown protocol
+
+  fe::DjiParserState state;
+  const auto first = fe::parseDjiTelemetrySample(miniSample(51.7, 5.8, 1000), &state);
+  const auto later = fe::parseDjiTelemetrySample(second, &state);
+  REQUIRE((first && later));
+  CHECK(*first->latitude == Approx(51.7));
+  CHECK(*later->latitude == Approx(51.8));
+  CHECK(*later->longitude == Approx(5.9));
+  CHECK(*later->absolute_altitude == Approx(2.0));
+  CHECK(*later->model == "FC9313");
+}
+
 TEST_CASE("DJI telemetry rejects data that is not a DJI sample") {
   CHECK_FALSE(fe::parseDjiTelemetrySample(Bytes{}));
   CHECK_FALSE(fe::parseDjiTelemetrySample(Bytes{0x08, 0x01}));
@@ -633,4 +654,30 @@ TEST_CASE("Serial number is written as BodySerialNumber") {
   const auto embedded = fe::detail::embedExif(fe::ImageFormat::png, encoded, telemetry);
   CHECK(readExif(fe::ImageFormat::png, Bytes{embedded.begin(), embedded.end()}).exif_text.at(0xA431)
         == "98JFN3Q5S016S6");
+}
+
+TEST_CASE("An incomplete video track does not repeat one position for every frame") {
+  // One track sample against many SRT cues, as when only the first sample of
+  // a track could be decoded.
+  auto only_sample = sampleTelemetry();
+  only_sample.serial_number = "98JFN3Q5S016S6";
+  const fe::DroneTelemetry track{{only_sample}};
+  std::string text;
+  for (int index = 0; index < 4; ++index) {
+    text += std::to_string(index + 1) + "\n00:00:0" + std::to_string(index) + ",000 --> 00:00:0"
+        + std::to_string(index) + ",500\n[latitude: 51.80" + std::to_string(index)
+        + "] [longitude: 5.83] [iso: 100]\n\n";
+  }
+  const fe::DroneTelemetry srt{fe::parseDjiSrt(text)};
+  REQUIRE(srt.size() == 4U);
+
+  const auto merged = fe::mergeDroneTelemetry(track, srt);
+  REQUIRE(merged.size() == 4U);
+  for (int index = 0; index < 4; ++index) {
+    const auto* sample = merged.nearest(index);
+    REQUIRE(sample != nullptr);
+    CHECK(*sample->latitude == Approx(51.80 + index * 0.001));
+    CHECK(sample->model == "FC9313");
+    CHECK(sample->serial_number == "98JFN3Q5S016S6");
+  }
 }
