@@ -33,6 +33,9 @@ struct RunOutputOptions {
   // When set, each saved image gets the EXIF metadata of the telemetry sample
   // closest to its frame.
   std::shared_ptr<const DroneTelemetry> drone_telemetry{};
+  // An SRT file to read telemetry from instead of the one next to the video.
+  // Used when the run loads telemetry itself (drone_telemetry is unset).
+  std::filesystem::path drone_metadata_srt{};
 };
 
 class RunOutputWriter final : public SelectedFrameSink {

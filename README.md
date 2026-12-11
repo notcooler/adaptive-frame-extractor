@@ -61,7 +61,7 @@ Fast motion:   ●   ●   ●   ●   ●   ●   ●   ●
 - **Manual frame extraction** from the preview
 - **JPEG, lossless PNG, or lossless TIFF** output at source resolution
 - Optional **16-bit PNG and TIFF**, keeping the precision of 10-bit and higher video
-- Optional **DJI drone metadata**: per-frame GPS position, altitude, and time copied from the video's telemetry into each image's EXIF data
+- Optional **DJI drone metadata**: per-frame GPS position, altitude, time, and camera settings copied from the video's telemetry or its SRT file into each image's EXIF data
 - Frame-accurate navigation and live preview
 - Optional separate output folders for each selected region
 - CSV manifest, extraction settings, and summary saved alongside the images
@@ -137,21 +137,41 @@ metadata:
 
 ## Drone metadata
 
-DJI drones record timed telemetry for every video frame in a `djmd` metadata
-track. With **Embed drone GPS metadata** (GUI) or `--embed-metadata` (CLI),
-each saved image gets the telemetry sample closest to its frame as EXIF data,
-so GIS and photogrammetry tools can read it like a photo from the drone:
+DJI drones record timed telemetry for every video frame, in a `djmd` metadata
+track inside the video and/or in an `.SRT` subtitle file saved next to it
+(turn on **Video Subtitles** in the DJI app to get one). With **Embed drone
+GPS metadata** (GUI) or `--embed-metadata` (CLI), each saved image gets the
+telemetry sample closest to its frame as EXIF data, so GIS and
+photogrammetry tools can read it like a photo from the drone:
 
-- GPS latitude, longitude, altitude (above or below sea level), and GPS
-  date and time (UTC; also written as the EXIF capture time)
-- Camera make and model
+- GPS latitude, longitude, and altitude above or below sea level
+- Capture time: from the metadata track, GPS time (UTC), also written as GPS
+  date and time; from an SRT file, the drone's local clock, written without
+  a time zone
+- From an SRT file: ISO, shutter speed, f-number, exposure compensation, and
+  35 mm equivalent focal length
+- Camera make, and the model when the metadata track names it
+
+The **Source** setting (GUI), `--metadata-source` (CLI), or
+`output.drone_metadata_source` (config file) chooses where telemetry comes
+from:
+
+| Source | Reads |
+| --- | --- |
+| `auto` (default) | The video's metadata track, or else the SRT file with the same name in the same folder (`DJI_0001.MP4` → `DJI_0001.SRT`) |
+| `video` | Only the video's metadata track |
+| `srt` | Only the SRT file |
+
+To use an SRT file with a different name or location, click **Choose SRT...**
+(GUI) or pass `--metadata-srt FILE` (CLI). The SRT height above the take-off
+point (`rel_alt`) has no EXIF tag and is not written.
 
 It works with JPEG, PNG (an `eXIf` chunk), and TIFF output, at 8 or 16 bits,
 and for manual **Extract** captures (which then add `_gps` to the file name).
-Videos without a GPS telemetry track (or MP4/MOV files that are not from a DJI
-drone) are processed normally, with a warning, and no metadata is written.
-The track layouts follow those documented by [ExifTool](https://exiftool.org/);
-models that ExifTool does not yet describe are not recognised.
+Videos without telemetry are processed normally, with a warning, and no
+metadata is written. The track layouts follow those documented by
+[ExifTool](https://exiftool.org/); models that ExifTool does not yet
+describe are not recognised.
 
 ## Command-line interface
 
@@ -162,7 +182,8 @@ A CLI is included for scripted workflows:
 ```
 
 Add `--embed-metadata` (or `output.embed_drone_metadata: true` in a config
-file) to embed drone metadata, described below.
+file) to embed drone metadata, or `--metadata-srt DJI_0001.SRT` to take it
+from a specific SRT file; see [Drone metadata](#drone-metadata).
 
 Run the following for all available options:
 

@@ -18,6 +18,7 @@
 #include <optional>
 #include <tuple>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fe = frame_extractor;
@@ -84,6 +85,10 @@ struct ParsedExif {
   std::map<std::uint16_t, std::vector<double>> gps_rationals;
   std::map<std::uint16_t, std::string> exif_text;
   std::map<std::uint16_t, unsigned> gps_bytes;
+  // RATIONAL and SRATIONAL values, and SHORT values, of the Exif IFD.
+  std::map<std::uint16_t, double> exif_rationals;
+  std::map<std::uint16_t, unsigned> exif_shorts;
+  bool has_gps{};
 };
 
 struct Reader {
@@ -112,7 +117,7 @@ void walkIfd(const Reader& r, std::size_t ifd, Visit&& visit) {
     const auto tag = static_cast<std::uint16_t>(r.u16(entry));
     const unsigned type = r.u16(entry + 2);
     const std::uint32_t n = r.u32(entry + 4);
-    const std::size_t unit = type == 5 ? 8U : type == 3 ? 2U : type == 4 ? 4U : 1U;
+    const std::size_t unit = type == 5 || type == 10 ? 8U : type == 3 ? 2U : type == 4 ? 4U : 1U;
     const std::size_t total = unit * n;
     const std::size_t value = total <= 4U ? entry + 8 : r.u32(entry + 8);
     REQUIRE(value + total <= r.size);
@@ -143,10 +148,20 @@ ParsedExif parseTiff(const std::uint8_t* data, std::size_t size) {
     walkIfd(r, exif_ifd, [&](std::uint16_t tag, unsigned type, std::uint32_t n, std::size_t value) {
       if (type == 2) {
         parsed.exif_text[tag] = str(value, n);
+      } else if (type == 3) {
+        parsed.exif_shorts[tag] = r.u16(value);
+      } else if (type == 5) {
+        parsed.exif_rationals[tag] = static_cast<double>(r.u32(value)) / r.u32(value + 4U);
+      } else if (type == 10) {
+        parsed.exif_rationals[tag] = static_cast<double>(static_cast<std::int32_t>(r.u32(value)))
+            / static_cast<std::int32_t>(r.u32(value + 4U));
       }
     });
   }
-  REQUIRE(gps_ifd != 0);
+  parsed.has_gps = gps_ifd != 0;
+  if (gps_ifd == 0) {
+    return parsed;
+  }
   walkIfd(r, gps_ifd, [&](std::uint16_t tag, unsigned type, std::uint32_t n, std::size_t value) {
     if (type == 2) {
       parsed.gps_text[tag] = str(value, n);
@@ -317,4 +332,205 @@ TEST_CASE("embed_drone_metadata config option") {
   std::filesystem::remove(path);
   CHECK(config.output.embed_drone_metadata);
   CHECK(fe::dumpConfigYaml(config).find("embed_drone_metadata: true") != std::string::npos);
+}
+
+// --- DJI SRT subtitle files --------------------------------------------------
+
+namespace {
+
+// The first cues of an SRT file from a DJI Mini 4 Pro class drone.
+constexpr const char* mini_srt =
+    "1\n"
+    "00:00:00,000 --> 00:00:00,016\n"
+    "<font size=\"28\">FrameCnt: 1, DiffTime: 16ms\n"
+    "2026-12-11 11:21:56.295\n"
+    "[iso: 100] [shutter: 1/400.0] [fnum: 1.8] [ev: 1.3] [color_md: default] [focal_len: 24.00] "
+    "[latitude: 51.807104] [longitude: 5.838773] [rel_alt: 32.000 abs_alt: 72.439] [ct: 4900] </font>\n"
+    "\n"
+    "2\n"
+    "00:00:00,016 --> 00:00:00,032\n"
+    "<font size=\"28\">FrameCnt: 2, DiffTime: 16ms\n"
+    "2026-12-11 11:21:56.312\n"
+    "[iso: 100] [shutter: 1/400.0] [fnum: 1.8] [ev: -0.7] [color_md: default] [focal_len: 24.00] "
+    "[latitude: 51.807110] [longitude: 5.838780] [rel_alt: 32.100 abs_alt: 72.539] [ct: 4900] </font>\n"
+    "\n";
+
+fe::FrameTelemetry srtSample() {
+  const auto samples = fe::parseDjiSrt(mini_srt);
+  REQUIRE(samples.size() == 2U);
+  return samples.front();
+}
+
+std::filesystem::path writeTempFile(const std::string& name, std::string_view contents) {
+  const auto path = std::filesystem::temp_directory_path() / name;
+  std::ofstream file{path, std::ios::binary};
+  file << contents;
+  return path;
+}
+
+}  // namespace
+
+TEST_CASE("DJI SRT cues are parsed") {
+  const auto samples = fe::parseDjiSrt(mini_srt);
+  REQUIRE(samples.size() == 2U);
+  const auto& first = samples[0];
+  CHECK(first.time_seconds == Approx(0.0));
+  CHECK(first.frame_number == 1);
+  CHECK(*first.latitude == Approx(51.807104));
+  CHECK(*first.longitude == Approx(5.838773));
+  CHECK(*first.absolute_altitude == Approx(72.439));
+  CHECK(*first.relative_altitude == Approx(32.0));
+  CHECK(*first.iso == Approx(100.0));
+  CHECK(*first.exposure_time == Approx(1.0 / 400.0));
+  CHECK(*first.f_number == Approx(1.8));
+  CHECK(*first.exposure_bias == Approx(1.3));
+  CHECK(*first.focal_length_35mm == Approx(24.0));
+  CHECK(first.local_date_time == "2026:12:11 11:21:56.295");
+  CHECK_FALSE(first.gps_date_time.has_value());
+  CHECK(first.make == "DJI");
+
+  CHECK(samples[1].time_seconds == Approx(0.016));
+  CHECK(samples[1].frame_number == 2);
+  CHECK(*samples[1].exposure_bias == Approx(-0.7));
+}
+
+TEST_CASE("DJI SRT parsing accepts older layouts and line endings") {
+  // Older firmware: "longtitude", a single "altitude", f-number times 100,
+  // CRLF line endings, a byte order mark, and no blank line at the end.
+  const std::string text =
+      "\xEF\xBB\xBF" "1\r\n"
+      "00:00:01,000 --> 00:00:01,033\r\n"
+      "SrtCnt : 1, DiffTime : 33ms\r\n"
+      "2019-06-02 10:31:22,345,678\r\n"
+      "[iso : 110] [shutter : 1/200.0] [fnum : 280] [ev : 0] [ct : 5500] [color_md : default] "
+      "[focal_len : 240] [latitude: -33.856159] [longtitude: 151.215256] [altitude: 21.5]";
+  const auto samples = fe::parseDjiSrt(text);
+  REQUIRE(samples.size() == 1U);
+  const auto& sample = samples.front();
+  CHECK(sample.time_seconds == Approx(1.0));
+  CHECK(*sample.latitude == Approx(-33.856159));
+  CHECK(*sample.longitude == Approx(151.215256));
+  CHECK(*sample.absolute_altitude == Approx(21.5));
+  CHECK(*sample.f_number == Approx(2.8));
+  CHECK(*sample.iso == Approx(110.0));
+  CHECK(sample.local_date_time == "2019:06:02 10:31:22.345");
+}
+
+TEST_CASE("DJI SRT cues without a GPS fix keep camera settings only") {
+  const auto samples = fe::parseDjiSrt(
+      "1\n00:00:00,000 --> 00:00:00,033\n"
+      "[iso: 400] [shutter: 1/50.0] [latitude: 0.000000] [longitude: 0.000000] "
+      "[rel_alt: 0.000 abs_alt: 0.000]\n\n"
+      "2\n00:00:00,033 --> 00:00:00,066\nnothing useful here\n\n");
+  REQUIRE(samples.size() == 1U);
+  CHECK_FALSE(samples.front().hasPosition());
+  CHECK_FALSE(samples.front().absolute_altitude.has_value());
+  CHECK(*samples.front().iso == Approx(400.0));
+  CHECK(fe::parseDjiSrt("not a subtitle file").empty());
+  CHECK(fe::parseDjiSrt("").empty());
+}
+
+TEST_CASE("EXIF from an SRT sample carries camera settings and local time") {
+  const auto [format, extension] = GENERATE(
+      std::tuple{fe::ImageFormat::jpg, ".jpg"},
+      std::tuple{fe::ImageFormat::png, ".png"},
+      std::tuple{fe::ImageFormat::tiff, ".tiff"});
+  cv::Mat image{32, 32, CV_8UC3, cv::Scalar{10, 20, 30}};
+  std::vector<unsigned char> encoded;
+  REQUIRE(cv::imencode(extension, image, encoded));
+  const auto embedded = fe::detail::embedExif(format, encoded, srtSample());
+  REQUIRE_FALSE(cv::imdecode(embedded, cv::IMREAD_UNCHANGED).empty());
+
+  const auto exif = readExif(format, Bytes{embedded.begin(), embedded.end()});
+  CHECK(exif.ifd0_text.at(0x010F) == "DJI");
+  CHECK(exif.exif_text.at(0x9003) == "2026:12:11 11:21:56");
+  CHECK(exif.exif_text.at(0x9291) == "295");
+  // The camera clock's zone is unknown: no offset and no GPS time.
+  CHECK_FALSE(exif.exif_text.contains(0x9011));
+  CHECK_FALSE(exif.gps_text.contains(0x001D));
+  CHECK(exif.exif_rationals.at(0x829A) == Approx(1.0 / 400.0));
+  CHECK(exif.exif_rationals.at(0x829D) == Approx(1.8));
+  CHECK(exif.exif_rationals.at(0x9204) == Approx(1.3));
+  CHECK(exif.exif_shorts.at(0x8827) == 100U);
+  CHECK(exif.exif_shorts.at(0xA405) == 24U);
+  REQUIRE(exif.has_gps);
+  CHECK(degrees(exif.gps_rationals.at(0x0002)) == Approx(51.807104).margin(1e-6));
+  CHECK(degrees(exif.gps_rationals.at(0x0004)) == Approx(5.838773).margin(1e-6));
+  CHECK(exif.gps_rationals.at(0x0006).front() == Approx(72.439));
+}
+
+TEST_CASE("EXIF without a position has no GPS block") {
+  fe::FrameTelemetry telemetry;
+  telemetry.iso = 400.0;
+  telemetry.exposure_time = 0.02;
+  cv::Mat image{16, 16, CV_8UC3, cv::Scalar{1, 2, 3}};
+  std::vector<unsigned char> encoded;
+  REQUIRE(cv::imencode(".jpg", image, encoded));
+  const auto embedded = fe::detail::embedExif(fe::ImageFormat::jpg, encoded, telemetry);
+  const auto exif = readExif(fe::ImageFormat::jpg, Bytes{embedded.begin(), embedded.end()});
+  CHECK_FALSE(exif.has_gps);
+  CHECK(exif.exif_shorts.at(0x8827) == 400U);
+  CHECK(exif.exif_rationals.at(0x829A) == Approx(0.02));
+}
+
+TEST_CASE("Drone telemetry is found in the SRT file next to a video") {
+  const auto directory = std::filesystem::temp_directory_path() / "fe_srt_sidecar_test";
+  std::filesystem::remove_all(directory);
+  std::filesystem::create_directories(directory);
+  const auto video = directory / "DJI_0004_D.MP4";
+  { std::ofstream file{video, std::ios::binary}; file << "not really a video"; }
+
+  // No SRT yet: nothing found, with a reason.
+  auto lookup = fe::loadDroneTelemetry(video, fe::DroneMetadataSource::automatic);
+  CHECK_FALSE(lookup.telemetry);
+  CHECK_FALSE(lookup.warning.empty());
+  CHECK_FALSE(fe::findSidecarSrt(video).has_value());
+
+  const auto sidecar = directory / "DJI_0004_D.SRT";
+  { std::ofstream file{sidecar, std::ios::binary}; file << mini_srt; }
+  REQUIRE(fe::findSidecarSrt(video).has_value());
+  CHECK(fe::findSidecarSrt(video)->filename() == "DJI_0004_D.SRT");
+
+  lookup = fe::loadDroneTelemetry(video, fe::DroneMetadataSource::automatic);
+  REQUIRE(lookup.telemetry);
+  CHECK(lookup.telemetry->size() == 2U);
+  CHECK(lookup.origin == sidecar);
+  CHECK(lookup.warning.empty());
+
+  lookup = fe::loadDroneTelemetry(video, fe::DroneMetadataSource::srt);
+  REQUIRE(lookup.telemetry);
+
+  // The video source ignores the SRT file.
+  lookup = fe::loadDroneTelemetry(video, fe::DroneMetadataSource::video);
+  CHECK_FALSE(lookup.telemetry);
+
+  // An explicitly chosen file is used instead of the sidecar.
+  const auto other = writeTempFile("fe_srt_other.srt",
+      "1\n00:00:00,000 --> 00:00:00,033\n[iso: 800] [latitude: 1.5] [longitude: 2.5]\n");
+  lookup = fe::loadDroneTelemetry(video, fe::DroneMetadataSource::srt, other);
+  REQUIRE(lookup.telemetry);
+  CHECK(lookup.origin == other);
+  CHECK(*lookup.telemetry->samples().front().iso == Approx(800.0));
+
+  lookup = fe::loadDroneTelemetry(video, fe::DroneMetadataSource::srt, directory / "missing.srt");
+  CHECK_FALSE(lookup.telemetry);
+  CHECK(lookup.warning.find("missing.srt") != std::string::npos);
+
+  std::filesystem::remove(other);
+  std::filesystem::remove_all(directory);
+}
+
+TEST_CASE("drone_metadata_source config option") {
+  CHECK(fe::Config{}.output.drone_metadata_source == fe::DroneMetadataSource::automatic);
+  const auto path = writeTempFile(
+      "fe_metadata_source_test.yaml", "output:\n  drone_metadata_source: SRT\n");
+  const auto config = fe::loadConfig(path);
+  CHECK(config.output.drone_metadata_source == fe::DroneMetadataSource::srt);
+  CHECK(fe::dumpConfigYaml(config).find("drone_metadata_source: srt") != std::string::npos);
+
+  const auto bad = writeTempFile(
+      "fe_metadata_source_bad.yaml", "output:\n  drone_metadata_source: gopro\n");
+  CHECK_THROWS_AS(fe::loadConfig(bad), std::invalid_argument);
+  std::filesystem::remove(path);
+  std::filesystem::remove(bad);
 }

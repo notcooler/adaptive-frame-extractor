@@ -4,11 +4,18 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace frame_extractor {
 
 enum class DisPreset { ultrafast, fast, medium };
 enum class ImageFormat { jpg, png, tiff };
+// Where drone telemetry for EXIF embedding comes from.
+//   automatic: the video's DJI metadata track, else the video's SRT subtitle
+//              file (same name, .SRT extension, same folder)
+//   video:     only the video's metadata track
+//   srt:       only an SRT subtitle file
+enum class DroneMetadataSource { automatic, video, srt };
 
 struct DisConfig {
   DisPreset preset{DisPreset::ultrafast};
@@ -62,6 +69,7 @@ struct OutputConfig {
   // video into each saved image's EXIF metadata. Videos without telemetry are
   // saved without it and a warning is reported.
   bool embed_drone_metadata{false};
+  DroneMetadataSource drone_metadata_source{DroneMetadataSource::automatic};
 
   bool operator==(const OutputConfig&) const = default;
 };
@@ -83,6 +91,9 @@ struct Config {
 [[nodiscard]] std::string dumpConfigYaml(const Config& config);
 [[nodiscard]] std::string toString(DisPreset preset);
 [[nodiscard]] std::string toString(ImageFormat format);
+[[nodiscard]] std::string toString(DroneMetadataSource source);
+// Accepts "auto", "video", or "srt" (any case); throws std::invalid_argument.
+[[nodiscard]] DroneMetadataSource parseDroneMetadataSource(std::string_view text);
 // Throws std::invalid_argument unless the depth is 8, or 16 with PNG or TIFF.
 void validateImageBitDepth(ImageFormat format, int image_bit_depth);
 

@@ -92,6 +92,7 @@ add_library(frame_extractor_core
   src/core/output.cpp
   src/core/processor.cpp
   src/core/run_files.cpp
+  src/core/srt_telemetry.cpp
   src/core/telemetry.cpp
   src/core/tracking.cpp
 )

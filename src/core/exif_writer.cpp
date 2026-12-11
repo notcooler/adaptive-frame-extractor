@@ -14,7 +14,15 @@ namespace {
 
 using Bytes = std::vector<unsigned char>;
 
-enum ExifType : std::uint16_t { byte_type = 1, ascii = 2, short_type = 3, long_type = 4, rational = 5, undefined = 7 };
+enum ExifType : std::uint16_t {
+  byte_type = 1,
+  ascii = 2,
+  short_type = 3,
+  long_type = 4,
+  rational = 5,
+  undefined = 7,
+  signed_rational = 10,
+};
 
 struct Order {
   bool little_endian{true};
@@ -74,6 +82,19 @@ Entry rationalEntry(
     order.put32(entry.data, numerator);
     order.put32(entry.data, denominator);
   }
+  return entry;
+}
+
+Entry shortEntry(const Order& order, std::uint16_t tag, std::uint32_t value) {
+  Entry entry{tag, short_type, 1U, {}, {}};
+  order.put16(entry.data, std::min<std::uint32_t>(value, 0xFFFFU));
+  return entry;
+}
+
+Entry signedRationalEntry(const Order& order, std::uint16_t tag, std::int32_t numerator, std::int32_t denominator) {
+  Entry entry{tag, signed_rational, 1U, {}, {}};
+  order.put32(entry.data, static_cast<std::uint32_t>(numerator));
+  order.put32(entry.data, static_cast<std::uint32_t>(denominator));
   return entry;
 }
 
@@ -181,6 +202,65 @@ struct Blocks {
   std::vector<Entry> gps;
 };
 
+// 1/400 s is written as 1/400 rather than as a decimal fraction.
+std::pair<std::uint32_t, std::uint32_t> exposureRational(double seconds) {
+  if (seconds < 1.0) {
+    const double reciprocal = 1.0 / seconds;
+    if (reciprocal <= 1.0e9 && std::abs(reciprocal - std::round(reciprocal)) < 0.01) {
+      return {1U, static_cast<std::uint32_t>(std::llround(reciprocal))};
+    }
+    return scaled(seconds, 1000000U);
+  }
+  return scaled(std::min(seconds, 4000.0), 1000U);
+}
+
+void addCaptureTime(Blocks& blocks, const Order& order, const FrameTelemetry& telemetry) {
+  if (const auto moment = parseDateTime(telemetry.gps_date_time)) {
+    if (telemetry.hasPosition()) {
+      blocks.gps.push_back(rationalEntry(
+          order, 0x0007, {{moment->hour, 1U}, {moment->minute, 1U}, scaled(moment->second, 1000U)}));
+      blocks.gps.push_back(textEntry(0x001D, moment->date));
+    }
+    // The drone reports GPS time, which is UTC.
+    const std::string stamp = moment->date + ' ' + moment->clock;
+    blocks.exif.push_back(textEntry(0x9003, stamp));
+    blocks.exif.push_back(textEntry(0x9004, stamp));
+    blocks.exif.push_back(textEntry(0x9011, "+00:00"));
+    if (!moment->fraction.empty()) {
+      blocks.exif.push_back(textEntry(0x9291, moment->fraction));
+    }
+  } else if (const auto local = parseDateTime(telemetry.local_date_time)) {
+    // The camera clock's time zone is unknown, so no offset or GPS time is
+    // written, as for a photo taken by the same camera.
+    const std::string stamp = local->date + ' ' + local->clock;
+    blocks.exif.push_back(textEntry(0x9003, stamp));
+    blocks.exif.push_back(textEntry(0x9004, stamp));
+    if (!local->fraction.empty()) {
+      blocks.exif.push_back(textEntry(0x9291, local->fraction));
+    }
+  }
+}
+
+void addCameraSettings(Blocks& blocks, const Order& order, const FrameTelemetry& telemetry) {
+  auto& exif = blocks.exif;
+  if (telemetry.exposure_time && *telemetry.exposure_time > 0.0) {
+    exif.push_back(rationalEntry(order, 0x829A, {exposureRational(*telemetry.exposure_time)}));
+  }
+  if (telemetry.f_number && *telemetry.f_number > 0.0 && *telemetry.f_number < 1000.0) {
+    exif.push_back(rationalEntry(order, 0x829D, {scaled(*telemetry.f_number, 100U)}));
+  }
+  if (telemetry.iso && *telemetry.iso > 0.0) {
+    exif.push_back(shortEntry(order, 0x8827, static_cast<std::uint32_t>(std::llround(std::min(*telemetry.iso, 65535.0)))));
+  }
+  if (telemetry.exposure_bias && std::abs(*telemetry.exposure_bias) < 100.0) {
+    exif.push_back(signedRationalEntry(
+        order, 0x9204, static_cast<std::int32_t>(std::lround(*telemetry.exposure_bias * 100.0)), 100));
+  }
+  if (telemetry.focal_length_35mm && *telemetry.focal_length_35mm >= 1.0) {
+    exif.push_back(shortEntry(order, 0xA405, static_cast<std::uint32_t>(std::llround(std::min(*telemetry.focal_length_35mm, 65535.0)))));
+  }
+}
+
 Blocks buildEntries(const Order& order, const FrameTelemetry& telemetry) {
   Blocks blocks;
   if (telemetry.make) {
@@ -190,31 +270,24 @@ Blocks buildEntries(const Order& order, const FrameTelemetry& telemetry) {
     blocks.ifd0.push_back(textEntry(0x0110, *telemetry.model));
   }
 
-  auto& gps = blocks.gps;
-  gps.push_back(byteEntry(0x0000, {2, 3, 0, 0}));
-  gps.push_back(textEntry(0x0001, *telemetry.latitude >= 0.0 ? "N" : "S"));
-  gps.push_back(coordinateEntry(order, 0x0002, *telemetry.latitude));
-  gps.push_back(textEntry(0x0003, *telemetry.longitude >= 0.0 ? "E" : "W"));
-  gps.push_back(coordinateEntry(order, 0x0004, *telemetry.longitude));
-  if (telemetry.absolute_altitude) {
-    gps.push_back(byteEntry(0x0005, {static_cast<unsigned char>(*telemetry.absolute_altitude < 0.0 ? 1 : 0)}));
-    gps.push_back(rationalEntry(order, 0x0006, {scaled(std::abs(*telemetry.absolute_altitude), 1000U)}));
-  }
-  gps.push_back(textEntry(0x0012, "WGS-84"));
-
-  if (const auto moment = parseDateTime(telemetry.gps_date_time)) {
-    gps.push_back(rationalEntry(
-        order, 0x0007, {{moment->hour, 1U}, {moment->minute, 1U}, scaled(moment->second, 1000U)}));
-    gps.push_back(textEntry(0x001D, moment->date));
-    // The drone reports GPS time, which is UTC.
-    const std::string stamp = moment->date + ' ' + moment->clock;
-    blocks.exif.push_back(byteEntry(0x9000, {'0', '2', '3', '1'}, undefined));
-    blocks.exif.push_back(textEntry(0x9003, stamp));
-    blocks.exif.push_back(textEntry(0x9004, stamp));
-    blocks.exif.push_back(textEntry(0x9011, "+00:00"));
-    if (!moment->fraction.empty()) {
-      blocks.exif.push_back(textEntry(0x9291, moment->fraction));
+  if (telemetry.hasPosition()) {
+    auto& gps = blocks.gps;
+    gps.push_back(byteEntry(0x0000, {2, 3, 0, 0}));
+    gps.push_back(textEntry(0x0001, *telemetry.latitude >= 0.0 ? "N" : "S"));
+    gps.push_back(coordinateEntry(order, 0x0002, *telemetry.latitude));
+    gps.push_back(textEntry(0x0003, *telemetry.longitude >= 0.0 ? "E" : "W"));
+    gps.push_back(coordinateEntry(order, 0x0004, *telemetry.longitude));
+    if (telemetry.absolute_altitude) {
+      gps.push_back(byteEntry(0x0005, {static_cast<unsigned char>(*telemetry.absolute_altitude < 0.0 ? 1 : 0)}));
+      gps.push_back(rationalEntry(order, 0x0006, {scaled(std::abs(*telemetry.absolute_altitude), 1000U)}));
     }
+    gps.push_back(textEntry(0x0012, "WGS-84"));
+  }
+
+  addCaptureTime(blocks, order, telemetry);
+  addCameraSettings(blocks, order, telemetry);
+  if (!blocks.exif.empty()) {
+    blocks.exif.push_back(byteEntry(0x9000, {'0', '2', '3', '1'}, undefined));
   }
   return blocks;
 }
@@ -241,7 +314,10 @@ Bytes buildBlocks(
   if (has_exif) {
     ifd0.push_back(longEntry(order, 0x8769, 0U));
   }
-  ifd0.push_back(longEntry(order, 0x8825, 0U));
+  const bool has_gps = !blocks.gps.empty();
+  if (has_gps) {
+    ifd0.push_back(longEntry(order, 0x8825, 0U));
+  }
 
   const auto exif_start = static_cast<std::uint32_t>(start + serializedSize(ifd0));
   const auto gps_start = static_cast<std::uint32_t>(
@@ -258,8 +334,10 @@ Bytes buildBlocks(
     const auto exif = serializeIfd(order, std::move(blocks.exif), exif_start, 0U);
     out.insert(out.end(), exif.begin(), exif.end());
   }
-  const auto gps = serializeIfd(order, std::move(blocks.gps), gps_start, 0U);
-  out.insert(out.end(), gps.begin(), gps.end());
+  if (has_gps) {
+    const auto gps = serializeIfd(order, std::move(blocks.gps), gps_start, 0U);
+    out.insert(out.end(), gps.begin(), gps.end());
+  }
   return out;
 }
 
@@ -398,7 +476,7 @@ std::vector<unsigned char> embedExif(
     ImageFormat format,
     std::vector<unsigned char> encoded,
     const FrameTelemetry& telemetry) {
-  if (!telemetry.hasPosition()) {
+  if (!telemetry.hasEmbeddableData()) {
     return encoded;
   }
   switch (format) {

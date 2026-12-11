@@ -9,9 +9,10 @@
 namespace frame_extractor::detail {
 
 // Adds EXIF metadata (camera make and model, capture time, GPS position and
-// altitude) to an encoded JPEG, PNG, or TIFF image and returns the result.
-// Embedding is best effort: input that is not a well-formed image of the given
-// format is returned unchanged, and a sample without a position adds nothing.
+// altitude, exposure settings) to an encoded JPEG, PNG, or TIFF image and
+// returns the result. Embedding is best effort: input that is not a
+// well-formed image of the given format is returned unchanged, and a sample
+// with neither a position nor camera settings adds nothing.
 [[nodiscard]] std::vector<unsigned char> embedExif(
     ImageFormat format,
     std::vector<unsigned char> encoded,
