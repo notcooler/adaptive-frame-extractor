@@ -385,6 +385,7 @@ TEST_CASE("DJI SRT cues are parsed") {
   CHECK(*first.f_number == Approx(1.8));
   CHECK(*first.exposure_bias == Approx(1.3));
   CHECK(*first.focal_length_35mm == Approx(24.0));
+  CHECK(*first.color_temperature == Approx(4900.0));
   CHECK(first.local_date_time == "2026:12:11 11:21:56.295");
   CHECK_FALSE(first.gps_date_time.has_value());
   CHECK(first.make == "DJI");
@@ -453,6 +454,10 @@ TEST_CASE("EXIF from an SRT sample carries camera settings and local time") {
   CHECK(exif.exif_rationals.at(0x9204) == Approx(1.3));
   CHECK(exif.exif_shorts.at(0x8827) == 100U);
   CHECK(exif.exif_shorts.at(0xA405) == 24U);
+  CHECK(exif.exif_rationals.at(0x9201) == Approx(std::log2(400.0)).margin(1e-3));  // ShutterSpeedValue
+  CHECK(exif.exif_rationals.at(0x9202) == Approx(2.0 * std::log2(1.8)).margin(1e-3));  // ApertureValue
+  CHECK(exif.ifd0_text.at(0x0132) == "2026:12:11 11:21:56");  // ModifyDate
+  CHECK(exif.gps_text.at(0x0009) == "A");
   REQUIRE(exif.has_gps);
   CHECK(degrees(exif.gps_rationals.at(0x0002)) == Approx(51.807104).margin(1e-6));
   CHECK(degrees(exif.gps_rationals.at(0x0004)) == Approx(5.838773).margin(1e-6));
@@ -533,4 +538,99 @@ TEST_CASE("drone_metadata_source config option") {
   CHECK_THROWS_AS(fe::loadConfig(bad), std::invalid_argument);
   std::filesystem::remove(path);
   std::filesystem::remove(bad);
+}
+
+namespace {
+
+std::string asText(const std::vector<unsigned char>& bytes) {
+  return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
+
+}  // namespace
+
+TEST_CASE("Values without an EXIF tag are embedded as DJI XMP") {
+  const auto [format, extension] = GENERATE(
+      std::tuple{fe::ImageFormat::jpg, ".jpg"},
+      std::tuple{fe::ImageFormat::png, ".png"},
+      std::tuple{fe::ImageFormat::tiff, ".tiff"});
+  cv::Mat image{32, 32, CV_8UC3, cv::Scalar{10, 20, 30}};
+  std::vector<unsigned char> encoded;
+  REQUIRE(cv::imencode(extension, image, encoded));
+  const auto embedded = fe::detail::embedExif(format, encoded, srtSample());
+  REQUIRE_FALSE(cv::imdecode(embedded, cv::IMREAD_UNCHANGED).empty());
+
+  const auto text = asText(embedded);
+  CHECK(text.find("rdf:about=\"DJI Meta Data\"") != std::string::npos);
+  CHECK(text.find("xmlns:drone-dji=\"http://www.dji.com/drone-dji/1.0/\"") != std::string::npos);
+  CHECK(text.find("drone-dji:AbsoluteAltitude=\"+72.439\"") != std::string::npos);
+  CHECK(text.find("drone-dji:RelativeAltitude=\"+32.000\"") != std::string::npos);
+  CHECK(text.find("drone-dji:WhiteBalanceCCT=\"4900\"") != std::string::npos);
+  if (format == fe::ImageFormat::jpg) {
+    CHECK(text.find(std::string{"http://ns.adobe.com/xap/1.0/\0", 29}) != std::string::npos);
+  } else if (format == fe::ImageFormat::png) {
+    CHECK(text.find(std::string{"iTXtXML:com.adobe.xmp\0", 22}) != std::string::npos);
+  }
+  // EXIF is still readable next to it.
+  CHECK(readExif(format, Bytes{embedded.begin(), embedded.end()}).has_gps);
+}
+
+TEST_CASE("XMP holds only the values the telemetry has") {
+  cv::Mat image{16, 16, CV_8UC3, cv::Scalar{1, 2, 3}};
+  std::vector<unsigned char> encoded;
+  REQUIRE(cv::imencode(".jpg", image, encoded));
+  fe::FrameTelemetry camera_only;
+  camera_only.iso = 200.0;
+  CHECK(asText(fe::detail::embedExif(fe::ImageFormat::jpg, encoded, camera_only))
+            .find("drone-dji") == std::string::npos);
+
+  // Only the values present are written.
+  const auto embedded = fe::detail::embedExif(fe::ImageFormat::jpg, encoded, sampleTelemetry());
+  CHECK(asText(embedded).find("drone-dji:AbsoluteAltitude=\"-12.771\"") != std::string::npos);
+  CHECK(asText(embedded).find("RelativeAltitude") == std::string::npos);
+  CHECK(asText(embedded).find("WhiteBalanceCCT") == std::string::npos);
+  // GPS time comes with an offset, which needs EXIF 2.31.
+  CHECK(asText(embedded).find("0231") != std::string::npos);
+}
+
+TEST_CASE("The video track and the SRT file are merged") {
+  auto track_sample = sampleTelemetry();
+  track_sample.time_seconds = 0.004;
+  track_sample.serial_number = "98JFN3Q5S016S6";
+  fe::FrameTelemetry no_fix;
+  no_fix.time_seconds = 0.026;
+  fe::FrameTelemetry far_away = sampleTelemetry();
+  far_away.time_seconds = 5.0;
+  const fe::DroneTelemetry track{{track_sample, no_fix, far_away}};
+  const fe::DroneTelemetry srt{fe::parseDjiSrt(mini_srt)};
+
+  const auto merged = fe::mergeDroneTelemetry(track, srt);
+  REQUIRE(merged.size() == 3U);
+  const auto& first = merged.samples()[0];
+  // The track's own values win.
+  CHECK(*first.latitude == Approx(51.772664));
+  CHECK(first.model == "FC9313");
+  CHECK(first.serial_number == "98JFN3Q5S016S6");
+  CHECK(first.gps_date_time == "2026:12:01 13:36:06.546");
+  // Missing ones come from the nearest SRT cue.
+  CHECK(*first.iso == Approx(100.0));
+  CHECK(*first.exposure_time == Approx(1.0 / 400.0));
+  CHECK(*first.relative_altitude == Approx(32.0));
+  CHECK(*first.color_temperature == Approx(4900.0));
+  // Without a fix in the track, the SRT position is used.
+  const auto& second = merged.samples()[1];
+  CHECK(*second.latitude == Approx(51.807110));
+  CHECK(*second.absolute_altitude == Approx(72.539));
+  // No SRT cue within half a second: nothing is added.
+  CHECK_FALSE(merged.samples()[2].iso.has_value());
+}
+
+TEST_CASE("Serial number is written as BodySerialNumber") {
+  auto telemetry = sampleTelemetry();
+  telemetry.serial_number = "98JFN3Q5S016S6";
+  cv::Mat image{16, 16, CV_8UC3, cv::Scalar{1, 2, 3}};
+  std::vector<unsigned char> encoded;
+  REQUIRE(cv::imencode(".png", image, encoded));
+  const auto embedded = fe::detail::embedExif(fe::ImageFormat::png, encoded, telemetry);
+  CHECK(readExif(fe::ImageFormat::png, Bytes{embedded.begin(), embedded.end()}).exif_text.at(0xA431)
+        == "98JFN3Q5S016S6");
 }

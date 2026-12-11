@@ -5,9 +5,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <iomanip>
+#include <locale>
+#include <sstream>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace frame_extractor::detail {
 namespace {
@@ -223,6 +228,7 @@ void addCaptureTime(Blocks& blocks, const Order& order, const FrameTelemetry& te
     }
     // The drone reports GPS time, which is UTC.
     const std::string stamp = moment->date + ' ' + moment->clock;
+    blocks.ifd0.push_back(textEntry(0x0132, stamp));
     blocks.exif.push_back(textEntry(0x9003, stamp));
     blocks.exif.push_back(textEntry(0x9004, stamp));
     blocks.exif.push_back(textEntry(0x9011, "+00:00"));
@@ -233,6 +239,7 @@ void addCaptureTime(Blocks& blocks, const Order& order, const FrameTelemetry& te
     // The camera clock's time zone is unknown, so no offset or GPS time is
     // written, as for a photo taken by the same camera.
     const std::string stamp = local->date + ' ' + local->clock;
+    blocks.ifd0.push_back(textEntry(0x0132, stamp));
     blocks.exif.push_back(textEntry(0x9003, stamp));
     blocks.exif.push_back(textEntry(0x9004, stamp));
     if (!local->fraction.empty()) {
@@ -245,9 +252,15 @@ void addCameraSettings(Blocks& blocks, const Order& order, const FrameTelemetry&
   auto& exif = blocks.exif;
   if (telemetry.exposure_time && *telemetry.exposure_time > 0.0) {
     exif.push_back(rationalEntry(order, 0x829A, {exposureRational(*telemetry.exposure_time)}));
+    // ShutterSpeedValue, in APEX units.
+    const double apex = std::clamp(-std::log2(*telemetry.exposure_time), -2000.0, 2000.0);
+    exif.push_back(signedRationalEntry(
+        order, 0x9201, static_cast<std::int32_t>(std::lround(apex * 1000.0)), 1000));
   }
-  if (telemetry.f_number && *telemetry.f_number > 0.0 && *telemetry.f_number < 1000.0) {
+  if (telemetry.f_number && *telemetry.f_number >= 1.0 && *telemetry.f_number < 1000.0) {
     exif.push_back(rationalEntry(order, 0x829D, {scaled(*telemetry.f_number, 100U)}));
+    // ApertureValue, in APEX units.
+    exif.push_back(rationalEntry(order, 0x9202, {scaled(2.0 * std::log2(*telemetry.f_number), 1000U)}));
   }
   if (telemetry.iso && *telemetry.iso > 0.0) {
     exif.push_back(shortEntry(order, 0x8827, static_cast<std::uint32_t>(std::llround(std::min(*telemetry.iso, 65535.0)))));
@@ -281,15 +294,66 @@ Blocks buildEntries(const Order& order, const FrameTelemetry& telemetry) {
       gps.push_back(byteEntry(0x0005, {static_cast<unsigned char>(*telemetry.absolute_altitude < 0.0 ? 1 : 0)}));
       gps.push_back(rationalEntry(order, 0x0006, {scaled(std::abs(*telemetry.absolute_altitude), 1000U)}));
     }
+    gps.push_back(textEntry(0x0009, "A"));  // measurement active
     gps.push_back(textEntry(0x0012, "WGS-84"));
   }
 
   addCaptureTime(blocks, order, telemetry);
   addCameraSettings(blocks, order, telemetry);
+  if (telemetry.serial_number) {
+    blocks.exif.push_back(textEntry(0xA431, *telemetry.serial_number));
+  }
   if (!blocks.exif.empty()) {
-    blocks.exif.push_back(byteEntry(0x9000, {'0', '2', '3', '1'}, undefined));
+    // DJI photos say 0230; the OffsetTime tags written with GPS time need 0231.
+    const bool has_offset = std::ranges::any_of(
+        blocks.exif, [](const Entry& entry) { return entry.tag == 0x9011; });
+    blocks.exif.push_back(has_offset ? byteEntry(0x9000, {'0', '2', '3', '1'}, undefined)
+                                     : byteEntry(0x9000, {'0', '2', '3', '0'}, undefined));
   }
   return blocks;
+}
+
+std::string signedFixed(double value, int decimals) {
+  std::ostringstream stream;
+  stream.imbue(std::locale::classic());
+  stream << std::showpos << std::fixed << std::setprecision(decimals) << value;
+  return stream.str();
+}
+
+// DJI photos keep values that EXIF has no tag for in XMP, in DJI's own
+// "drone-dji" namespace. The same names are used here, and only values the
+// telemetry carries are written. Empty when there are none.
+std::string xmpPacket(const FrameTelemetry& telemetry) {
+  std::vector<std::pair<std::string, std::string>> values;
+  if (telemetry.hasPosition() && telemetry.absolute_altitude) {
+    values.emplace_back("AbsoluteAltitude", signedFixed(*telemetry.absolute_altitude, 3));
+  }
+  if (telemetry.hasPosition() && telemetry.relative_altitude) {
+    values.emplace_back("RelativeAltitude", signedFixed(*telemetry.relative_altitude, 3));
+  }
+  if (telemetry.color_temperature && *telemetry.color_temperature > 0.0
+      && *telemetry.color_temperature < 100000.0) {
+    values.emplace_back(
+        "WhiteBalanceCCT", std::to_string(std::lround(*telemetry.color_temperature)));
+  }
+  if (values.empty()) {
+    return {};
+  }
+  std::string packet =
+      "<?xpacket begin=\"\xEF\xBB\xBF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n"
+      "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n"
+      " <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
+      "  <rdf:Description rdf:about=\"DJI Meta Data\"\n"
+      "    xmlns:drone-dji=\"http://www.dji.com/drone-dji/1.0/\"";
+  for (const auto& [name, value] : values) {
+    packet += "\n    drone-dji:" + name + "=\"" + value + "\"";
+  }
+  packet +=
+      "/>\n"
+      " </rdf:RDF>\n"
+      "</x:xmpmeta>\n"
+      "<?xpacket end=\"w\"?>";
+  return packet;
 }
 
 // IFD0 (plus its sub-IFDs) laid out from `start`. `existing` holds entries kept
@@ -299,8 +363,16 @@ Bytes buildBlocks(
     const FrameTelemetry& telemetry,
     std::vector<Entry> existing,
     std::uint32_t start,
-    std::uint32_t next_ifd) {
+    std::uint32_t next_ifd,
+    bool include_xmp = false) {
   auto blocks = buildEntries(order, telemetry);
+  if (include_xmp) {
+    if (const auto xmp = xmpPacket(telemetry); !xmp.empty()) {
+      Entry entry{0x02BC, byte_type, static_cast<std::uint32_t>(xmp.size()), {}, {}};
+      entry.data.assign(xmp.begin(), xmp.end());
+      blocks.ifd0.push_back(std::move(entry));
+    }
+  }
   auto& ifd0 = existing;
   const auto present = [&](std::uint16_t tag) {
     return std::ranges::any_of(ifd0, [tag](const Entry& entry) { return entry.tag == tag; });
@@ -369,9 +441,22 @@ std::vector<unsigned char> embedJpeg(Bytes encoded, const FrameTelemetry& teleme
   if (payload.size() + 2U > 0xFFFFU) {
     return encoded;
   }
-  const auto length = static_cast<std::uint32_t>(payload.size() + 2U);
-  Bytes segment{0xFF, 0xE1, static_cast<unsigned char>(length >> 8U), static_cast<unsigned char>(length & 0xFFU)};
-  segment.insert(segment.end(), payload.begin(), payload.end());
+  const auto app1 = [](const Bytes& body) {
+    const auto length = static_cast<std::uint32_t>(body.size() + 2U);
+    Bytes segment{0xFF, 0xE1, static_cast<unsigned char>(length >> 8U), static_cast<unsigned char>(length & 0xFFU)};
+    segment.insert(segment.end(), body.begin(), body.end());
+    return segment;
+  };
+  Bytes segment = app1(payload);
+  if (const auto xmp = xmpPacket(telemetry); !xmp.empty()) {
+    constexpr std::string_view xmp_header{"http://ns.adobe.com/xap/1.0/\0", 29};
+    Bytes body{xmp_header.begin(), xmp_header.end()};
+    body.insert(body.end(), xmp.begin(), xmp.end());
+    if (body.size() + 2U <= 0xFFFFU) {
+      const auto xmp_segment = app1(body);
+      segment.insert(segment.end(), xmp_segment.begin(), xmp_segment.end());
+    }
+  }
   encoded.insert(encoded.begin() + static_cast<std::ptrdiff_t>(position), segment.begin(), segment.end());
   return encoded;
 }
@@ -411,6 +496,17 @@ std::vector<unsigned char> embedPng(Bytes encoded, const FrameTelemetry& telemet
   chunk.insert(chunk.end(), type.begin(), type.end());
   chunk.insert(chunk.end(), tiff.begin(), tiff.end());
   big.put32(chunk, crc32(chunk.data() + 4U, chunk.size() - 4U));
+  if (const auto xmp = xmpPacket(telemetry); !xmp.empty()) {
+    // Uncompressed iTXt with the standard XMP keyword and empty language and
+    // translated keyword.
+    constexpr std::string_view keyword{"XML:com.adobe.xmp\0\0\0\0\0", 22};
+    Bytes body{'i', 'T', 'X', 't'};
+    body.insert(body.end(), keyword.begin(), keyword.end());
+    body.insert(body.end(), xmp.begin(), xmp.end());
+    big.put32(chunk, static_cast<std::uint32_t>(body.size() - 4U));
+    chunk.insert(chunk.end(), body.begin(), body.end());
+    big.put32(chunk, crc32(body.data(), body.size()));
+  }
   encoded.insert(encoded.begin() + static_cast<std::ptrdiff_t>(after_header), chunk.begin(), chunk.end());
   return encoded;
 }
@@ -462,7 +558,8 @@ std::vector<unsigned char> embedTiff(Bytes encoded, const FrameTelemetry& teleme
     encoded.push_back(0);
   }
   const auto start = static_cast<std::uint32_t>(encoded.size());
-  const auto blocks = buildBlocks(order, telemetry, std::move(existing), start, next_ifd);
+  // TIFF keeps XMP in IFD0 (XMLPacket); JPEG and PNG have their own places.
+  const auto blocks = buildBlocks(order, telemetry, std::move(existing), start, next_ifd, true);
   encoded.insert(encoded.end(), blocks.begin(), blocks.end());
   Bytes pointer;
   order.put32(pointer, start);

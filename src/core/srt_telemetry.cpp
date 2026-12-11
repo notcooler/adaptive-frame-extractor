@@ -210,6 +210,8 @@ std::optional<FrameTelemetry> parseCue(std::string_view text, double start_secon
       telemetry.exposure_bias = number;
     } else if (key == "focal_len" && *number > 0.0) {
       telemetry.focal_length_35mm = number;
+    } else if (key == "ct" && *number > 0.0) {
+      telemetry.color_temperature = number;
     }
   });
   if (latitude && longitude && validPosition(*latitude, *longitude)) {
@@ -348,73 +350,120 @@ void appendWarning(std::string& destination, const std::string& message) {
   destination += message;
 }
 
-bool tryVideo(const std::filesystem::path& video, DroneTelemetryLookup& lookup) {
+std::shared_ptr<const DroneTelemetry> tryVideo(
+    const std::filesystem::path& video,
+    std::string& warning) {
   try {
     if (auto telemetry = DroneTelemetry::load(video)) {
-      lookup.telemetry = std::make_shared<const DroneTelemetry>(std::move(*telemetry));
-      lookup.origin = video;
-      return true;
+      return std::make_shared<const DroneTelemetry>(std::move(*telemetry));
     }
-    appendWarning(lookup.warning, "no DJI GPS telemetry track in the video");
+    appendWarning(warning, "no DJI GPS telemetry track in the video");
   } catch (const std::exception& error) {
-    appendWarning(lookup.warning, std::string{"cannot read the video's telemetry: "} + error.what());
+    appendWarning(warning, std::string{"cannot read the video's telemetry: "} + error.what());
   }
-  return false;
+  return nullptr;
 }
 
-bool trySrt(
+// Sets `path` to the SRT file actually read.
+std::shared_ptr<const DroneTelemetry> trySrt(
     const std::filesystem::path& video,
-    const std::filesystem::path& srt_file,
-    DroneTelemetryLookup& lookup) {
-  std::filesystem::path path = srt_file;
+    std::filesystem::path& path,
+    std::string& warning) {
   if (path.empty()) {
     const auto sidecar = findSidecarSrt(video);
     if (!sidecar) {
-      appendWarning(lookup.warning, "no SRT file named like the video next to it");
-      return false;
+      appendWarning(warning, "no SRT file named like the video next to it");
+      return nullptr;
     }
     path = *sidecar;
   }
   try {
     if (auto telemetry = DroneTelemetry::loadSrt(path)) {
-      lookup.telemetry = std::make_shared<const DroneTelemetry>(std::move(*telemetry));
-      lookup.origin = path;
-      return true;
+      return std::make_shared<const DroneTelemetry>(std::move(*telemetry));
     }
-    appendWarning(lookup.warning, "no DJI telemetry in " + displayName(path));
+    appendWarning(warning, "no DJI telemetry in " + displayName(path));
   } catch (const std::exception& error) {
-    appendWarning(lookup.warning, displayName(path) + ": " + error.what());
+    appendWarning(warning, displayName(path) + ": " + error.what());
   }
-  return false;
+  return nullptr;
+}
+
+template <typename T>
+void fillMissing(std::optional<T>& destination, const std::optional<T>& source) {
+  if (!destination && source) {
+    destination = source;
+  }
 }
 
 }  // namespace
+
+DroneTelemetry mergeDroneTelemetry(const DroneTelemetry& track, const DroneTelemetry& srt) {
+  constexpr double max_offset_seconds = 0.5;
+  std::vector<FrameTelemetry> merged = track.samples();
+  for (auto& sample : merged) {
+    const FrameTelemetry* extra = srt.nearest(sample.time_seconds);
+    if (extra == nullptr
+        || std::abs(extra->time_seconds - sample.time_seconds) > max_offset_seconds) {
+      continue;
+    }
+    if (!sample.hasPosition() && extra->hasPosition()) {
+      sample.latitude = extra->latitude;
+      sample.longitude = extra->longitude;
+      sample.absolute_altitude = extra->absolute_altitude;
+    }
+    if (sample.hasPosition()) {
+      fillMissing(sample.relative_altitude, extra->relative_altitude);
+    }
+    fillMissing(sample.local_date_time, extra->local_date_time);
+    fillMissing(sample.iso, extra->iso);
+    fillMissing(sample.exposure_time, extra->exposure_time);
+    fillMissing(sample.f_number, extra->f_number);
+    fillMissing(sample.exposure_bias, extra->exposure_bias);
+    fillMissing(sample.focal_length_35mm, extra->focal_length_35mm);
+    fillMissing(sample.color_temperature, extra->color_temperature);
+    fillMissing(sample.make, extra->make);
+  }
+  return DroneTelemetry{std::move(merged)};
+}
 
 DroneTelemetryLookup loadDroneTelemetry(
     const std::filesystem::path& video,
     DroneMetadataSource source,
     const std::filesystem::path& srt_file) {
   DroneTelemetryLookup lookup;
+  std::filesystem::path srt_path = srt_file;
   switch (source) {
     case DroneMetadataSource::video:
-      tryVideo(video, lookup);
+      lookup.telemetry = tryVideo(video, lookup.warning);
+      lookup.origin = video;
       break;
     case DroneMetadataSource::srt:
-      trySrt(video, srt_file, lookup);
+      lookup.telemetry = trySrt(video, srt_path, lookup.warning);
+      lookup.origin = srt_path;
       break;
-    case DroneMetadataSource::automatic:
-      // An explicitly chosen SRT file wins over the video's own track.
-      if (!srt_file.empty()) {
-        if (!trySrt(video, srt_file, lookup)) {
-          tryVideo(video, lookup);
-        }
-      } else if (!tryVideo(video, lookup)) {
-        trySrt(video, srt_file, lookup);
+    case DroneMetadataSource::automatic: {
+      // The track has GPS time, model, and serial number; the SRT file has
+      // camera settings and the height above take-off. Use whatever exists.
+      auto track = tryVideo(video, lookup.warning);
+      auto srt = trySrt(video, srt_path, lookup.warning);
+      if (track && srt) {
+        lookup.telemetry = std::make_shared<const DroneTelemetry>(mergeDroneTelemetry(*track, *srt));
+        lookup.origin = video;
+        lookup.srt_origin = srt_path;
+      } else if (track) {
+        lookup.telemetry = std::move(track);
+        lookup.origin = video;
+      } else if (srt) {
+        lookup.telemetry = std::move(srt);
+        lookup.origin = srt_path;
       }
       break;
+    }
   }
   if (lookup.telemetry) {
     lookup.warning.clear();
+  } else {
+    lookup.origin.clear();
   }
   return lookup;
 }

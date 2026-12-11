@@ -26,7 +26,7 @@ struct FrameTelemetry {
   // Metres above mean sea level, negative below.
   std::optional<double> absolute_altitude{};
   // Metres above the take-off point (SRT files only). EXIF has no tag for it,
-  // so it is not embedded.
+  // so it is embedded as XMP drone-dji:RelativeAltitude, as in DJI photos.
   std::optional<double> relative_altitude{};
   // UTC "YYYY:MM:DD HH:MM:SS[.fff]".
   std::optional<std::string> gps_date_time{};
@@ -39,6 +39,7 @@ struct FrameTelemetry {
   std::optional<double> f_number{};
   std::optional<double> exposure_bias{};  // EV
   std::optional<double> focal_length_35mm{};  // millimetres, 35 mm equivalent
+  std::optional<double> color_temperature{};  // white balance, kelvin
   std::optional<std::string> make{};
   std::optional<std::string> model{};
   std::optional<std::string> serial_number{};
@@ -48,7 +49,8 @@ struct FrameTelemetry {
   }
   [[nodiscard]] bool hasCameraSettings() const {
     return iso.has_value() || exposure_time.has_value() || f_number.has_value()
-        || exposure_bias.has_value() || focal_length_35mm.has_value();
+        || exposure_bias.has_value() || focal_length_35mm.has_value()
+        || color_temperature.has_value();
   }
   // Whether the sample holds anything worth writing to an image.
   [[nodiscard]] bool hasEmbeddableData() const {
@@ -110,14 +112,24 @@ struct DroneTelemetryLookup {
   std::shared_ptr<const DroneTelemetry> telemetry;
   // The file the telemetry came from.
   std::filesystem::path origin;
+  // The SRT file combined with the video's track, when both were used.
+  std::filesystem::path srt_origin;
   // Why nothing was found, or why a source was skipped.
   std::string warning;
 };
 
-// Loads telemetry for a video from the chosen source. `srt_file` overrides
-// the sidecar SRT for the automatic and srt sources; leave it empty to use
-// the sidecar. Never throws for missing or unreadable sources: it reports
-// them in `warning` instead.
+// Fills values missing from each sample of `track` with those of the `srt`
+// sample nearest in time (within half a second): camera settings, relative
+// altitude, colour temperature, and, without a fix in the track, position.
+[[nodiscard]] DroneTelemetry mergeDroneTelemetry(
+    const DroneTelemetry& track,
+    const DroneTelemetry& srt);
+
+// Loads telemetry for a video from the chosen source. The automatic source
+// combines the video's track with the SRT file when both exist, and uses
+// either one alone otherwise. `srt_file` overrides the sidecar SRT for the
+// automatic and srt sources; leave it empty to use the sidecar. Never throws
+// for missing or unreadable sources: it reports them in `warning` instead.
 [[nodiscard]] DroneTelemetryLookup loadDroneTelemetry(
     const std::filesystem::path& video,
     DroneMetadataSource source,

@@ -179,8 +179,8 @@ ControlSidebarResult drawControlSidebar(
     }
     ImGui::EndDisabled();
     ImGui::SetItemTooltip(
-        "Automatic uses the telemetry track in the video, or else the SRT "
-        "file the drone saved next to it.");
+        "Automatic combines the telemetry track in the video with the SRT "
+        "file the drone saved next to it, using whichever exists.");
     if (project.drone_metadata_source != DroneMetadataSource::video) {
       ImGui::BeginDisabled(!view.controls_enabled);
       if (ImGui::Button("Choose SRT...", ImVec2{sidebar_button_width, 0.0F})) {
