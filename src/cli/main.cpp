@@ -28,6 +28,8 @@ struct CliOptions {
   std::size_t start_frame{};
   std::optional<std::size_t> max_frames;
   bool embed_metadata{};
+  std::optional<fe::DroneMetadataSource> metadata_source;
+  std::filesystem::path metadata_srt;
 };
 
 std::atomic<fe::CancellationToken*> active_token{nullptr};
@@ -75,7 +77,12 @@ void printUsage(std::ostream& output) {
       << "  --max-frames N          Maximum frames to process (must be >= 1)\n"
       << "  --duration-frames N     Alias for --max-frames\n"
       << "  --embed-metadata        Copy DJI GPS position, altitude, and time from the video's\n"
-      << "                          telemetry into each image's EXIF data\n"
+      << "                          telemetry (or its SRT file) into each image's EXIF data\n"
+      << "  --metadata-source SRC   Where --embed-metadata reads telemetry: auto (default: the\n"
+      << "                          video's track and the SRT file next to it, combined),\n"
+      << "                          video, or srt\n"
+      << "  --metadata-srt FILE     Read telemetry from this DJI SRT file (implies\n"
+      << "                          --embed-metadata and --metadata-source srt)\n"
       << "  -h, --help              Show this help\n"
       << "  --version               Show the version\n";
 }
@@ -116,6 +123,16 @@ CliOptions parseArguments(int argc, char** argv) {
       options.max_frames = parseNonnegative(
           requireValue(index, argc, argv, argument), argument, false);
     } else if (argument == "--embed-metadata") {
+      options.embed_metadata = true;
+    } else if (argument == "--metadata-source") {
+      options.metadata_source =
+          fe::parseDroneMetadataSource(requireValue(index, argc, argv, argument));
+      options.embed_metadata = true;
+    } else if (argument == "--metadata-srt") {
+      options.metadata_srt = std::filesystem::path{requireValue(index, argc, argv, argument)};
+      if (options.metadata_srt.empty()) {
+        throw std::invalid_argument("--metadata-srt requires a file");
+      }
       options.embed_metadata = true;
     } else if (argument == "--duration-frames") {
       duration_frames = parseNonnegative(
@@ -230,6 +247,18 @@ int main(int argc, char** argv) {
     if (options.embed_metadata) {
       config.output.embed_drone_metadata = true;
     }
+    if (options.metadata_source) {
+      config.output.drone_metadata_source = *options.metadata_source;
+    }
+    if (!options.metadata_srt.empty() && !options.metadata_source) {
+      config.output.drone_metadata_source = fe::DroneMetadataSource::srt;
+    }
+    if (!options.metadata_srt.empty()
+        && config.output.drone_metadata_source == fe::DroneMetadataSource::video) {
+      throw std::invalid_argument("--metadata-srt cannot be used with --metadata-source video");
+    }
+    fe::RunOutputOptions output_options;
+    output_options.drone_metadata_srt = options.metadata_srt;
     fe::CancellationToken cancellation;
     TerminalObserver observer;
     const fe::ProcessOptions process_options{
@@ -242,7 +271,7 @@ int main(int argc, char** argv) {
               options.output_dir,
               config,
               process_options,
-              {}},
+              output_options},
           &observer,
           &cancellation,
           nullptr,

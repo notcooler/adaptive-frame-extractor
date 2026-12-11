@@ -120,7 +120,7 @@ void RunOutputWriter::onFrameSelected(
     } else {
       sample = options_.drone_telemetry->atIndex(selected.decoded_frame_index);
     }
-    if (sample != nullptr && sample->hasPosition()) {
+    if (sample != nullptr && sample->hasEmbeddableData()) {
       telemetry = *sample;
     }
   }
