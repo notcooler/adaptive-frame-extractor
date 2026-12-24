@@ -398,6 +398,21 @@ void fillMissing(std::optional<T>& destination, const std::optional<T>& source) 
 }  // namespace
 
 DroneTelemetry mergeDroneTelemetry(const DroneTelemetry& track, const DroneTelemetry& srt) {
+  if (track.empty()) {
+    return srt;
+  }
+  if (track.size() * 2U < srt.size()) {
+    // A track with far fewer samples than the SRT has cues (one per frame)
+    // was not fully understood, and its positions would repeat across many
+    // frames. Use the SRT for everything but what only the track knows.
+    std::vector<FrameTelemetry> samples = srt.samples();
+    const auto& first = track.samples().front();
+    for (auto& sample : samples) {
+      fillMissing(sample.model, first.model);
+      fillMissing(sample.serial_number, first.serial_number);
+    }
+    return DroneTelemetry{std::move(samples)};
+  }
   constexpr double max_offset_seconds = 0.5;
   std::vector<FrameTelemetry> merged = track.samples();
   for (auto& sample : merged) {
